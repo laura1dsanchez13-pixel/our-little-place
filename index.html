@@ -1,0 +1,1887 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Café &amp; Libros de Invierno</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;600;700&amp;family=Playfair+Display:ital,wght@0,500;0,700;1,500&amp;family=Quicksand:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            snow: '#FFF9FB',
+            blush: '#F8D7E3',
+            blushDeep: '#E8B6C8',
+            ice: '#D6EBF5',
+            iceDeep: '#B2D6E8',
+            mint: '#D8EFE3',
+            mintDeep: '#A8D4BE',
+            lavender: '#E8DFF5',
+            champagne: '#E6C78A',
+            champagneDeep: '#CFA95E',
+            cocoa: '#5C4A47',
+            cocoaLight: '#856F6B',
+          },
+          fontFamily: {
+            serif: ['"Playfair Display"', 'Georgia', 'serif'],
+            sans: ['"Quicksand"', 'system-ui', 'sans-serif'],
+            hand: ['"Caveat"', 'cursive'],
+          },
+        },
+      },
+    };
+  </script>
+
+  <style>
+    /* --- Base pastel invernal --- */
+    body {
+      background-color: #FFF9FB;
+      background-image:
+        radial-gradient(circle at 15% 15%, rgba(248, 215, 227, 0.45) 0%, transparent 45%),
+        radial-gradient(circle at 85% 20%, rgba(214, 235, 245, 0.55) 0%, transparent 45%),
+        radial-gradient(circle at 50% 85%, rgba(216, 239, 227, 0.45) 0%, transparent 50%),
+        radial-gradient(rgba(230, 199, 138, 0.25) 1px, transparent 0);
+      background-size: 100% 100%, 100% 100%, 100% 100%, 34px 34px;
+      color: #5C4A47;
+      font-family: 'Quicksand', sans-serif;
+      overflow-x: hidden;
+    }
+
+    /* --- Lucecitas pastel arriba --- */
+    .fairy-lights {
+      display: flex;
+      justify-content: space-around;
+      align-items: flex-start;
+      padding: 0 12px;
+      position: relative;
+      z-index: 15;
+      pointer-events: none;
+      border-bottom: 1.5px solid rgba(230, 199, 138, 0.4);
+      background: rgba(255, 249, 251, 0.7);
+    }
+    .fairy-bulb {
+      width: 11px;
+      height: 15px;
+      border-radius: 50% 50% 50% 50% / 40% 40% 60% 60%;
+      background: #F8D7E3;
+      box-shadow: 0 0 12px 4px rgba(248, 215, 227, 0.9);
+      animation: twinkle 2.6s infinite ease-in-out;
+    }
+    .fairy-bulb:nth-child(2n) {
+      background: #D6EBF5;
+      box-shadow: 0 0 12px 4px rgba(214, 235, 245, 0.95);
+      animation-delay: 0.7s;
+    }
+    .fairy-bulb:nth-child(3n) {
+      background: #FFF1C1;
+      box-shadow: 0 0 14px 5px rgba(230, 199, 138, 0.85);
+      animation-delay: 1.4s;
+    }
+    .fairy-bulb:nth-child(4n) {
+      background: #D8EFE3;
+      box-shadow: 0 0 12px 4px rgba(216, 239, 227, 0.9);
+      animation-delay: 2s;
+    }
+    @keyframes twinkle {
+      0%, 100% { opacity: 0.65; transform: scale(0.92); }
+      50% { opacity: 1; transform: scale(1.12); }
+    }
+
+    /* --- Copos de nieve cayendo --- */
+    #snow-container {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+      z-index: 1;
+    }
+    .snowflake {
+      position: absolute;
+      top: -40px;
+      color: #FFFFFF;
+      text-shadow: 0 0 8px rgba(178, 214, 232, 0.9), 0 0 3px rgba(230, 199, 138, 0.6);
+      user-select: none;
+      animation: snowfall linear infinite;
+    }
+    @keyframes snowfall {
+      0% { transform: translateY(-10vh) translateX(0px) rotate(0deg); opacity: 0; }
+      12% { opacity: 0.95; }
+      88% { opacity: 0.85; }
+      100% { transform: translateY(112vh) translateX(55px) rotate(360deg); opacity: 0; }
+    }
+
+    /* --- Pegatinas (stickers) con borde blanco --- */
+    .sticker {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      filter:
+        drop-shadow(1.5px 0 0 #fff)
+        drop-shadow(-1.5px 0 0 #fff)
+        drop-shadow(0 1.5px 0 #fff)
+        drop-shadow(0 -1.5px 0 #fff)
+        drop-shadow(0 4px 8px rgba(92, 74, 71, 0.16));
+      user-select: none;
+      transition: transform 0.25s ease;
+    }
+    .sticker:hover {
+      transform: scale(1.18) rotate(-6deg);
+    }
+
+    /* --- Washi tape pastel --- */
+    .washi-tape {
+      position: absolute;
+      top: -12px;
+      left: 50%;
+      transform: translateX(-50%) rotate(-2deg);
+      width: 112px;
+      height: 25px;
+      background: repeating-linear-gradient(
+        45deg,
+        rgba(248, 215, 227, 0.92),
+        rgba(248, 215, 227, 0.92) 8px,
+        rgba(255, 249, 251, 0.92) 8px,
+        rgba(255, 249, 251, 0.92) 14px
+      );
+      box-shadow: 0 2px 6px rgba(92, 74, 71, 0.1);
+      border-radius: 3px;
+      z-index: 10;
+      pointer-events: none;
+    }
+    .washi-tape.ice {
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(214, 235, 245, 0.92),
+        rgba(214, 235, 245, 0.92) 8px,
+        rgba(255, 249, 251, 0.92) 8px,
+        rgba(255, 249, 251, 0.92) 14px
+      );
+      transform: translateX(-50%) rotate(3deg);
+    }
+    .washi-tape.mint {
+      background: repeating-linear-gradient(
+        45deg,
+        rgba(216, 239, 227, 0.95),
+        rgba(216, 239, 227, 0.95) 8px,
+        rgba(230, 199, 138, 0.5) 8px,
+        rgba(230, 199, 138, 0.5) 14px
+      );
+      transform: translateX(-50%) rotate(-2.5deg);
+    }
+
+    /* --- Polaroid pastel --- */
+    .polaroid {
+      background: #FFFFFF;
+      padding: 12px 12px 40px 12px;
+      border-radius: 8px;
+      box-shadow: 0 12px 26px rgba(92, 74, 71, 0.1), 0 2px 6px rgba(232, 182, 200, 0.25);
+      border: 1.5px solid rgba(248, 215, 227, 0.7);
+      position: relative;
+      transition: transform 0.3s ease, box-shadow 0.3s ease;
+    }
+    .polaroid:hover {
+      transform: translateY(-4px) rotate(0deg) !important;
+      box-shadow: 0 18px 34px rgba(92, 74, 71, 0.14);
+    }
+
+    /* --- Notita adhesiva pastel --- */
+    .sticky-note {
+      background: linear-gradient(160deg, #FFFDF5 0%, #F8ECF3 100%);
+      box-shadow: 0 6px 14px rgba(92, 74, 71, 0.08);
+      border-bottom-right-radius: 18px;
+      border: 1px solid rgba(232, 182, 200, 0.5);
+      position: relative;
+    }
+    .sticky-note::after {
+      content: '';
+      position: absolute;
+      bottom: 0;
+      right: 0;
+      width: 22px;
+      height: 22px;
+      background: linear-gradient(135deg, transparent 50%, rgba(214, 235, 245, 0.75) 50%);
+      border-top-left-radius: 4px;
+    }
+
+    /* --- Tarjeta del Menú Pastel --- */
+    .menu-card {
+      transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.3s ease;
+    }
+    .menu-card:hover {
+      transform: translateY(-6px);
+      box-shadow: 0 18px 30px rgba(92, 74, 71, 0.13), 0 0 0 2px rgba(230, 199, 138, 0.5);
+    }
+
+    /* --- Lomos de libros pastel en la estantería --- */
+    .book-spine {
+      writing-mode: vertical-rl;
+      text-orientation: mixed;
+      border-radius: 10px 10px 4px 4px;
+      box-shadow:
+        inset -6px 0 12px rgba(92, 74, 71, 0.08),
+        inset 4px 0 8px rgba(255, 255, 255, 0.6),
+        0 8px 18px rgba(92, 74, 71, 0.14);
+      transition: transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.3s ease;
+      position: relative;
+    }
+    .book-spine:hover {
+      transform: translateY(-16px) scale(1.04);
+      box-shadow:
+        inset -6px 0 12px rgba(92, 74, 71, 0.06),
+        inset 4px 0 10px rgba(255, 255, 255, 0.8),
+        0 18px 28px rgba(92, 74, 71, 0.18),
+        0 0 20px rgba(230, 199, 138, 0.45);
+    }
+
+    /* --- Papel cálido pastel para la carta --- */
+    .aged-paper {
+      background-color: #FFFDFB;
+      background-image: linear-gradient(to bottom, rgba(232, 182, 200, 0.22) 1px, transparent 1px);
+      background-size: 100% 2.1rem;
+      box-shadow: inset 0 0 36px rgba(214, 235, 245, 0.35), 0 10px 25px rgba(92, 74, 71, 0.08);
+    }
+
+    /* --- Cupón pastel --- */
+    .coupon-ticket {
+      position: relative;
+      background: #FFFFFF;
+      border: 2px dashed #E6C78A;
+      border-radius: 18px;
+      box-shadow: 0 6px 14px rgba(92, 74, 71, 0.07);
+      overflow: hidden;
+    }
+    .coupon-stamp {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 249, 251, 0.72);
+      backdrop-filter: blur(1.5px);
+      pointer-events: none;
+      animation: stampIn 0.35s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+    }
+    .stamp-badge {
+      border: 3.5px solid #CFA95E;
+      color: #5C4A47;
+      padding: 6px 18px;
+      border-radius: 999px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      transform: rotate(-8deg);
+      background: linear-gradient(135deg, #F8D7E3 0%, #FFF9FB 100%);
+      box-shadow: 0 4px 14px rgba(230, 199, 138, 0.45);
+    }
+    @keyframes stampIn {
+      0% { transform: scale(1.7); opacity: 0; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+
+    /* --- Modo Editar vs Modo Regalo --- */
+    body.gift-mode .edit-only { display: none !important; }
+    body.edit-mode .editable-field {
+      outline: 1.5px dashed rgba(207, 169, 94, 0.7);
+      outline-offset: 3px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.75);
+      cursor: text;
+    }
+    body.edit-mode .editable-field:focus {
+      outline: 2px solid #E8B6C8;
+      background: #FFFFFF;
+    }
+
+    /* --- Animación de modales --- */
+    .modal-backdrop { animation: fadeIn 0.22s ease; }
+    .modal-card { animation: popUp 0.28s cubic-bezier(0.22, 1, 0.36, 1); }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes popUp {
+      from { opacity: 0; transform: translateY(18px) scale(0.96); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:"Quicksand", system-ui, sans-serif;font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.sticky{position:sticky}.inset-0{inset:0px}.-bottom-3{bottom:-0.75rem}.-left-3{left:-0.75rem}.-left-4{left:-1rem}.-right-3{right:-0.75rem}.-top-3{top:-0.75rem}.bottom-4{bottom:1rem}.left-1\/2{left:50%}.left-4{left:1rem}.right-4{right:1rem}.right-6{right:1.5rem}.top-0{top:0px}.top-2{top:0.5rem}.top-6{top:1.5rem}.top-8{top:2rem}.-right-2{right:-0.5rem}.z-10{z-index:10}.z-20{z-index:20}.z-50{z-index:50}.z-\[100\]{z-index:100}.float-right{float:right}.mx-auto{margin-left:auto;margin-right:auto}.-mt-2{margin-top:-0.5rem}.mb-1{margin-bottom:0.25rem}.mb-1\.5{margin-bottom:0.375rem}.mb-12{margin-bottom:3rem}.mb-14{margin-bottom:3.5rem}.mb-2{margin-bottom:0.5rem}.mb-3{margin-bottom:0.75rem}.mb-4{margin-bottom:1rem}.mb-5{margin-bottom:1.25rem}.mb-6{margin-bottom:1.5rem}.mb-8{margin-bottom:2rem}.mt-1{margin-top:0.25rem}.mt-2{margin-top:0.5rem}.mt-3{margin-top:0.75rem}.mt-5{margin-top:1.25rem}.mt-6{margin-top:1.5rem}.block{display:block}.inline-block{display:inline-block}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.aspect-square{aspect-ratio:1 / 1}.aspect-video{aspect-ratio:16 / 9}.h-2{height:0.5rem}.h-6{height:1.5rem}.h-9{height:2.25rem}.h-\[195px\]{height:195px}.h-\[235px\]{height:235px}.h-\[250px\]{height:250px}.h-full{height:100%}.max-h-\[90vh\]{max-height:90vh}.min-h-screen{min-height:100vh}.min-h-\[140px\]{min-height:140px}.min-h-\[160px\]{min-height:160px}.min-h-\[260px\]{min-height:260px}.w-12{width:3rem}.w-24{width:6rem}.w-9{width:2.25rem}.w-full{width:100%}.max-w-2xl{max-width:42rem}.max-w-3xl{max-width:48rem}.max-w-4xl{max-width:56rem}.max-w-5xl{max-width:64rem}.max-w-\[260px\]{max-width:260px}.max-w-\[90vw\]{max-width:90vw}.max-w-xl{max-width:36rem}.max-w-\[270px\]{max-width:270px}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.-translate-x-1\/2{--tw-translate-x:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-90{--tw-rotate:90deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-\[-12deg\]{--tw-rotate:-12deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-\[-14deg\]{--tw-rotate:-14deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-\[-16deg\]{--tw-rotate:-16deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-\[-2deg\]{--tw-rotate:-2deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-\[12deg\]{--tw-rotate:12deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.rotate-\[14deg\]{--tw-rotate:14deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.cursor-pointer{cursor:pointer}.select-none{-webkit-user-select:none;user-select:none}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-end{align-items:flex-end}.items-center{align-items:center}.justify-end{justify-content:flex-end}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-4{gap:1rem}.gap-5{gap:1.25rem}.gap-6{gap:1.5rem}.gap-8{gap:2rem}.gap-3{gap:0.75rem}.overflow-hidden{overflow:hidden}.overflow-y-auto{overflow-y:auto}.whitespace-pre-line{white-space:pre-line}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-sm{border-radius:0.125rem}.rounded-xl{border-radius:0.75rem}.rounded-lg{border-radius:0.5rem}.rounded-b-xl{border-bottom-right-radius:0.75rem;border-bottom-left-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-4{border-width:4px}.border-b{border-bottom-width:1px}.border-b-\[16px\]{border-bottom-width:16px}.border-t{border-top-width:1px}.border-t-2{border-top-width:2px}.border-t-4{border-top-width:4px}.border-dashed{border-style:dashed}.border-blush{--tw-border-opacity:1;border-color:rgb(248 215 227 / var(--tw-border-opacity, 1))}.border-blush\/50{border-color:rgb(248 215 227 / 0.5)}.border-blush\/80{border-color:rgb(248 215 227 / 0.8)}.border-blushDeep{--tw-border-opacity:1;border-color:rgb(232 182 200 / var(--tw-border-opacity, 1))}.border-blushDeep\/40{border-color:rgb(232 182 200 / 0.4)}.border-blushDeep\/50{border-color:rgb(232 182 200 / 0.5)}.border-blushDeep\/60{border-color:rgb(232 182 200 / 0.6)}.border-blushDeep\/70{border-color:rgb(232 182 200 / 0.7)}.border-champagne\/60{border-color:rgb(230 199 138 / 0.6)}.border-champagne\/70{border-color:rgb(230 199 138 / 0.7)}.border-cocoa\/10{border-color:rgb(92 74 71 / 0.1)}.border-iceDeep{--tw-border-opacity:1;border-color:rgb(178 214 232 / var(--tw-border-opacity, 1))}.border-iceDeep\/50{border-color:rgb(178 214 232 / 0.5)}.border-iceDeep\/60{border-color:rgb(178 214 232 / 0.6)}.border-iceDeep\/70{border-color:rgb(178 214 232 / 0.7)}.border-mintDeep{--tw-border-opacity:1;border-color:rgb(168 212 190 / var(--tw-border-opacity, 1))}.border-mintDeep\/65{border-color:rgb(168 212 190 / 0.65)}.border-mintDeep\/70{border-color:rgb(168 212 190 / 0.7)}.border-white{--tw-border-opacity:1;border-color:rgb(255 255 255 / var(--tw-border-opacity, 1))}.border-white\/95{border-color:rgb(255 255 255 / 0.95)}.border-champagne{--tw-border-opacity:1;border-color:rgb(230 199 138 / var(--tw-border-opacity, 1))}.bg-blush{--tw-bg-opacity:1;background-color:rgb(248 215 227 / var(--tw-bg-opacity, 1))}.bg-blushDeep{--tw-bg-opacity:1;background-color:rgb(232 182 200 / var(--tw-bg-opacity, 1))}.bg-champagne{--tw-bg-opacity:1;background-color:rgb(230 199 138 / var(--tw-bg-opacity, 1))}.bg-cocoa{--tw-bg-opacity:1;background-color:rgb(92 74 71 / var(--tw-bg-opacity, 1))}.bg-cocoa\/35{background-color:rgb(92 74 71 / 0.35)}.bg-cocoa\/45{background-color:rgb(92 74 71 / 0.45)}.bg-ice{--tw-bg-opacity:1;background-color:rgb(214 235 245 / var(--tw-bg-opacity, 1))}.bg-ice\/30{background-color:rgb(214 235 245 / 0.3)}.bg-ice\/35{background-color:rgb(214 235 245 / 0.35)}.bg-iceDeep{--tw-bg-opacity:1;background-color:rgb(178 214 232 / var(--tw-bg-opacity, 1))}.bg-lavender\/45{background-color:rgb(232 223 245 / 0.45)}.bg-lavender\/90{background-color:rgb(232 223 245 / 0.9)}.bg-mint{--tw-bg-opacity:1;background-color:rgb(216 239 227 / var(--tw-bg-opacity, 1))}.bg-snow{--tw-bg-opacity:1;background-color:rgb(255 249 251 / var(--tw-bg-opacity, 1))}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/70{background-color:rgb(255 255 255 / 0.7)}.bg-white\/80{background-color:rgb(255 255 255 / 0.8)}.bg-white\/85{background-color:rgb(255 255 255 / 0.85)}.bg-white\/95{background-color:rgb(255 255 255 / 0.95)}.bg-gradient-to-b{background-image:linear-gradient(to bottom, var(--tw-gradient-stops))}.bg-gradient-to-br{background-image:linear-gradient(to bottom right, var(--tw-gradient-stops))}.from-blush{--tw-gradient-from:#F8D7E3 var(--tw-gradient-from-position);--tw-gradient-to:rgb(248 215 227 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-blush\/90{--tw-gradient-from:rgb(248 215 227 / 0.9) var(--tw-gradient-from-position);--tw-gradient-to:rgb(248 215 227 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-ice{--tw-gradient-from:#D6EBF5 var(--tw-gradient-from-position);--tw-gradient-to:rgb(214 235 245 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-ice\/90{--tw-gradient-from:rgb(214 235 245 / 0.9) var(--tw-gradient-from-position);--tw-gradient-to:rgb(214 235 245 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-lavender\/70{--tw-gradient-from:rgb(232 223 245 / 0.7) var(--tw-gradient-from-position);--tw-gradient-to:rgb(232 223 245 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-mint{--tw-gradient-from:#D8EFE3 var(--tw-gradient-from-position);--tw-gradient-to:rgb(216 239 227 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-mint\/95{--tw-gradient-from:rgb(216 239 227 / 0.95) var(--tw-gradient-from-position);--tw-gradient-to:rgb(216 239 227 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-snow{--tw-gradient-to:rgb(255 249 251 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #FFF9FB var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-blush\/55{--tw-gradient-to:rgb(248 215 227 / 0.55) var(--tw-gradient-to-position)}.to-blushDeep{--tw-gradient-to:#E8B6C8 var(--tw-gradient-to-position)}.to-iceDeep{--tw-gradient-to:#B2D6E8 var(--tw-gradient-to-position)}.to-mintDeep\/80{--tw-gradient-to:rgb(168 212 190 / 0.8) var(--tw-gradient-to-position)}.to-white{--tw-gradient-to:#fff var(--tw-gradient-to-position)}.object-cover{object-fit:cover}.p-2{padding:0.5rem}.p-3{padding:0.75rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-6{padding:1.5rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-4{padding-top:1rem;padding-bottom:1rem}.py-5{padding-top:1.25rem;padding-bottom:1.25rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.pb-0{padding-bottom:0px}.pb-2{padding-bottom:0.5rem}.pb-28{padding-bottom:7rem}.pt-2{padding-top:0.5rem}.pt-3{padding-top:0.75rem}.pt-4{padding-top:1rem}.pt-8{padding-top:2rem}.text-left{text-align:left}.text-center{text-align:center}.text-right{text-align:right}.font-hand{font-family:"Caveat", cursive}.font-serif{font-family:"Playfair Display", Georgia, serif}.text-2xl{font-size:1.5rem;line-height:2rem}.text-3xl{font-size:1.875rem;line-height:2.25rem}.text-4xl{font-size:2.25rem;line-height:2.5rem}.text-\[11px\]{font-size:11px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.text-\[10px\]{font-size:10px}.font-bold{font-weight:700}.uppercase{text-transform:uppercase}.leading-\[2\.1rem\]{line-height:2.1rem}.leading-relaxed{line-height:1.625}.leading-snug{line-height:1.375}.leading-tight{line-height:1.25}.tracking-\[0\.22em\]{letter-spacing:0.22em}.tracking-\[0\.2em\]{letter-spacing:0.2em}.tracking-tight{letter-spacing:-0.025em}.tracking-wide{letter-spacing:0.025em}.tracking-wider{letter-spacing:0.05em}.tracking-widest{letter-spacing:0.1em}.text-cocoa{--tw-text-opacity:1;color:rgb(92 74 71 / var(--tw-text-opacity, 1))}.text-cocoa\/70{color:rgb(92 74 71 / 0.7)}.text-cocoaLight{--tw-text-opacity:1;color:rgb(133 111 107 / var(--tw-text-opacity, 1))}.text-snow{--tw-text-opacity:1;color:rgb(255 249 251 / var(--tw-text-opacity, 1))}.opacity-0{opacity:0}.opacity-90{opacity:0.9}.shadow{--tw-shadow:0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 1px 3px 0 var(--tw-shadow-color), 0 1px 2px -1px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-lg{--tw-shadow:0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 10px 15px -3px var(--tw-shadow-color), 0 4px 6px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition{transition-property:color, background-color, border-color, fill, stroke, opacity, box-shadow, transform, filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.hover\:scale-105:hover{--tw-scale-x:1.05;--tw-scale-y:1.05;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.hover\:bg-blushDeep:hover{--tw-bg-opacity:1;background-color:rgb(232 182 200 / var(--tw-bg-opacity, 1))}.hover\:bg-cocoaLight:hover{--tw-bg-opacity:1;background-color:rgb(133 111 107 / var(--tw-bg-opacity, 1))}.hover\:bg-iceDeep:hover{--tw-bg-opacity:1;background-color:rgb(178 214 232 / var(--tw-bg-opacity, 1))}.hover\:bg-mintDeep:hover{--tw-bg-opacity:1;background-color:rgb(168 212 190 / var(--tw-bg-opacity, 1))}.hover\:text-cocoaLight:hover{--tw-text-opacity:1;color:rgb(133 111 107 / var(--tw-text-opacity, 1))}.hover\:opacity-100:hover{opacity:1}.hover\:brightness-95:hover{--tw-brightness:brightness(.95);filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.focus\:border-blushDeep:focus{--tw-border-opacity:1;border-color:rgb(232 182 200 / var(--tw-border-opacity, 1))}.focus\:border-champagneDeep:focus{--tw-border-opacity:1;border-color:rgb(207 169 94 / var(--tw-border-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.group:hover .group-hover\:translate-x-1{--tw-translate-x:0.25rem;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}@media (min-width: 640px){.sm\:mb-16{margin-bottom:4rem}.sm\:inline-block{display:inline-block}.sm\:flex{display:flex}.sm\:inline-flex{display:inline-flex}.sm\:h-\[260px\]{height:260px}.sm\:h-\[275px\]{height:275px}.sm\:min-h-\[290px\]{min-height:290px}.sm\:w-28{width:7rem}.sm\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:justify-around{justify-content:space-around}.sm\:gap-8{gap:2rem}.sm\:p-10{padding:2.5rem}.sm\:p-8{padding:2rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:pt-12{padding-top:3rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-4xl{font-size:2.25rem;line-height:2.5rem}.sm\:text-5xl{font-size:3rem;line-height:1}.sm\:text-\[26px\]{font-size:26px}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-lg{font-size:1.125rem;line-height:1.75rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xl{font-size:1.25rem;line-height:1.75rem}}@media (min-width: 768px){.md\:col-span-5{grid-column:span 5 / span 5}.md\:col-span-7{grid-column:span 7 / span 7}.md\:inline-block{display:inline-block}.md\:grid-cols-12{grid-template-columns:repeat(12, minmax(0, 1fr))}.md\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.md\:text-left{text-align:left}.md\:text-6xl{font-size:3.75rem;line-height:1}}</style></head>
+<body class="edit-mode min-h-screen relative">
+  <!-- Copos de nieve animados -->
+  <div id="snow-container" aria-hidden="true"><span class="snowflake" style="left: 58.4354vw; animation-duration: 12.5798s; animation-delay: -7.29228s; font-size: 1.77503rem;">❄</span><span class="snowflake" style="left: 48.9014vw; animation-duration: 8.87655s; animation-delay: -7.00059s; font-size: 0.758166rem;">❅</span><span class="snowflake" style="left: 88.2526vw; animation-duration: 8.99536s; animation-delay: -8.2034s; font-size: 0.711736rem;">❆</span><span class="snowflake" style="left: 27.9443vw; animation-duration: 16.4957s; animation-delay: -1.95876s; font-size: 1.43626rem;">·</span><span class="snowflake" style="left: 51.6854vw; animation-duration: 15.8622s; animation-delay: -1.77426s; font-size: 1.50674rem;">❄</span><span class="snowflake" style="left: 34.7292vw; animation-duration: 12.5518s; animation-delay: -0.117515s; font-size: 1.41255rem;">•</span><span class="snowflake" style="left: 40.6361vw; animation-duration: 9.65286s; animation-delay: -13.1047s; font-size: 0.824938rem;">❄</span><span class="snowflake" style="left: 69.6376vw; animation-duration: 19.6891s; animation-delay: -7.77988s; font-size: 1.47645rem;">❅</span><span class="snowflake" style="left: 77.1094vw; animation-duration: 11.2607s; animation-delay: -9.03557s; font-size: 0.836392rem;">❆</span><span class="snowflake" style="left: 77.7184vw; animation-duration: 10.2907s; animation-delay: -12.7816s; font-size: 1.77035rem;">·</span><span class="snowflake" style="left: 53.4747vw; animation-duration: 13.5117s; animation-delay: -14.0958s; font-size: 1.79588rem;">❄</span><span class="snowflake" style="left: 21.9874vw; animation-duration: 13.2974s; animation-delay: -1.45372s; font-size: 1.48273rem;">•</span><span class="snowflake" style="left: 1.01026vw; animation-duration: 17.4603s; animation-delay: -1.03237s; font-size: 0.708796rem;">❄</span><span class="snowflake" style="left: 92.4491vw; animation-duration: 19.2479s; animation-delay: -7.41747s; font-size: 1.42715rem;">❅</span><span class="snowflake" style="left: 23.5755vw; animation-duration: 16.1282s; animation-delay: -13.7184s; font-size: 1.34655rem;">❆</span><span class="snowflake" style="left: 37.5089vw; animation-duration: 19.0412s; animation-delay: -7.14446s; font-size: 1.26971rem;">·</span><span class="snowflake" style="left: 93.1231vw; animation-duration: 17.5107s; animation-delay: -9.26344s; font-size: 1.16617rem;">❄</span><span class="snowflake" style="left: 73.334vw; animation-duration: 11.2921s; animation-delay: -4.24783s; font-size: 1.55539rem;">•</span><span class="snowflake" style="left: 56.7617vw; animation-duration: 12.984s; animation-delay: -5.38077s; font-size: 1.58238rem;">❄</span><span class="snowflake" style="left: 19.0672vw; animation-duration: 8.14216s; animation-delay: -1.60757s; font-size: 1.74143rem;">❅</span><span class="snowflake" style="left: 29.8483vw; animation-duration: 17.2771s; animation-delay: -5.81935s; font-size: 1.09277rem;">❆</span><span class="snowflake" style="left: 58.5058vw; animation-duration: 13.3002s; animation-delay: -6.69249s; font-size: 1.15143rem;">·</span><span class="snowflake" style="left: 84.0766vw; animation-duration: 18.0116s; animation-delay: -3.07246s; font-size: 1.67825rem;">❄</span><span class="snowflake" style="left: 31.6077vw; animation-duration: 10.1766s; animation-delay: -7.95614s; font-size: 0.84994rem;">•</span><span class="snowflake" style="left: 43.1253vw; animation-duration: 8.21829s; animation-delay: -9.63179s; font-size: 1.39973rem;">❄</span><span class="snowflake" style="left: 55.4855vw; animation-duration: 16.6791s; animation-delay: -11.3438s; font-size: 1.59575rem;">❅</span><span class="snowflake" style="left: 38.5061vw; animation-duration: 10.6513s; animation-delay: -14.695s; font-size: 1.49267rem;">❆</span><span class="snowflake" style="left: 44.9534vw; animation-duration: 12.3978s; animation-delay: -13.6278s; font-size: 1.22378rem;">·</span><span class="snowflake" style="left: 44.8713vw; animation-duration: 13.8741s; animation-delay: -0.983113s; font-size: 0.813515rem;">❄</span><span class="snowflake" style="left: 61.8171vw; animation-duration: 11.162s; animation-delay: -7.9055s; font-size: 1.23137rem;">•</span></div>
+
+  <!-- Lucecitas pastel superiores -->
+  <div class="fairy-lights w-full h-6" aria-hidden="true">
+    <span class="fairy-bulb mt-1"></span>
+    <span class="fairy-bulb mt-2"></span>
+    <span class="fairy-bulb mt-1"></span>
+    <span class="fairy-bulb mt-2"></span>
+    <span class="fairy-bulb mt-1"></span>
+    <span class="fairy-bulb mt-2 hidden sm:inline-block"></span>
+    <span class="fairy-bulb mt-1 hidden sm:inline-block"></span>
+    <span class="fairy-bulb mt-2 hidden md:inline-block"></span>
+    <span class="fairy-bulb mt-1 hidden md:inline-block"></span>
+    <span class="fairy-bulb mt-2 hidden md:inline-block"></span>
+  </div>
+
+  <!-- Toast (sin alert) -->
+  <div id="toast" class="fixed top-6 left-1/2 -translate-x-1/2 z-[100] px-5 py-3 rounded-full bg-white text-cocoa text-sm font-bold shadow-xl border-2 border-blush flex items-center gap-2">
+    <span id="toast-icon">💾</span>
+    <span id="toast-msg">Cambios guardados en este navegador</span>
+  </div>
+
+  <!-- Controles flotantes -->
+  <div id="floating-toolbar" class="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-2">
+    <div id="edit-actions" class="edit-only flex flex-wrap justify-end gap-2 max-w-[90vw]">
+      <button onclick="saveData()" class="px-4 py-2.5 rounded-full bg-mint text-cocoa text-xs sm:text-sm font-bold shadow-lg border border-mintDeep hover:brightness-95 transition flex items-center gap-1.5 cursor-pointer">
+        <span>💾</span> Guardar cambios
+      </button>
+      <button onclick="exportGiftHTML()" class="px-4 py-2.5 rounded-full bg-blush text-cocoa text-xs sm:text-sm font-bold shadow-lg border border-blushDeep hover:brightness-95 transition flex items-center gap-1.5 cursor-pointer">
+        <span>🎁</span> Descargar HTML listo para regalar
+      </button>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <button onclick="toggleSnow()" id="snow-toggle-btn" title="Pausar/Activar nieve" class="p-3 rounded-full bg-white/95 text-cocoa border border-iceDeep shadow-lg hover:scale-105 transition text-base cursor-pointer">
+        ❄️
+      </button>
+      <button onclick="toggleMode()" id="mode-toggle-btn" class="px-4 py-2.5 rounded-full bg-cocoa text-snow text-xs sm:text-sm font-bold shadow-xl border border-champagne/70 hover:bg-cocoaLight transition flex items-center gap-2 cursor-pointer">
+        <span id="mode-icon">👀</span>
+        <span id="mode-text">Ver Modo Regalo</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Banner solo en Modo Edición -->
+  <div class="edit-only relative z-20 bg-lavender/90 text-cocoa text-xs sm:text-sm py-2 px-4 text-center shadow-sm border-b border-blushDeep/40">
+    <span>✏️ <strong>Modo Edición:</strong> abre cada elemento del menú o libro para personalizar textos, fotos y links. Al terminar, pulsa <strong>"Descargar HTML listo para regalar"</strong>.</span>
+  </div>
+
+  <!-- CONTENIDO PRINCIPAL -->
+  <main class="relative z-10 max-w-5xl mx-auto px-4 sm:px-6 pt-8 pb-28 sm:pt-12">
+
+    <!-- ENCABEZADO -->
+    <header class="text-center mb-12 sm:mb-16 relative">
+      <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-white/85 border border-blushDeep/60 text-cocoa text-xs font-bold tracking-wider uppercase mb-4 shadow-sm">
+        <span class="sticker text-base">🎀</span>
+        <span id="site-badge" class="editable-field" contenteditable="true" data-path="header.badge">Edición Invernal</span>
+        <span class="sticker text-base">❄️</span>
+      </div>
+
+      <h1 id="site-title" class="editable-field font-serif text-4xl sm:text-5xl md:text-6xl font-bold text-cocoa tracking-tight leading-tight" contenteditable="true" data-path="header.title">Café &amp; Libros de Invierno</h1>
+      <p id="site-subtitle" class="editable-field font-hand text-2xl sm:text-3xl text-cocoaLight mt-2 max-w-xl mx-auto" contenteditable="true" data-path="header.subtitle">Un rincón pastel lleno de pequeñas sorpresas para ti</p>
+
+      <!-- Pegatinas pastel decorativas -->
+      <span class="hidden sm:inline-flex sticker text-3xl absolute top-2 left-4 rotate-[-14deg]">🎄</span>
+      <span class="hidden sm:inline-flex sticker text-3xl absolute top-6 right-6 rotate-[12deg]">⭐</span>
+    </header>
+
+    <!-- ZONA A: EL MENÚ DE INVIERNO (TOTALMENTE SORPRESA, SIN SPOILERS) -->
+    <section id="menu-invierno" class="mb-14 sm:mb-16">
+      <div class="text-center mb-8">
+        <span class="text-xs font-bold uppercase tracking-[0.22em] text-cocoaLight">☕ Especiales de la Casa</span>
+        <h2 class="font-serif text-3xl sm:text-4xl font-bold text-cocoa mt-1">El Menú de Invierno</h2>
+        <p class="text-sm sm:text-base text-cocoaLight mt-1">Elige una opción para abrir tu sorpresa.</p>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <!-- Opción 1: Latte de Nieve -->
+        <button onclick="openModal('modal-welcome')" class="menu-card group text-left bg-gradient-to-br from-blush/90 via-snow to-white text-cocoa rounded-3xl p-6 shadow-lg border-2 border-blushDeep/50 relative overflow-hidden cursor-pointer">
+          <div class="flex items-start justify-between mb-5">
+            <span class="sticker text-4xl">☕</span>
+            <span class="text-[11px] font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-white/80 text-cocoa border border-champagne/60">N.° 1</span>
+          </div>
+          <h3 class="font-serif text-2xl font-bold text-cocoa leading-snug">Latte de Nieve</h3>
+          <p class="font-hand text-xl text-cocoaLight mt-2">Toca para abrir...</p>
+          <div class="mt-5 pt-3 border-t border-cocoa/10 flex items-center justify-between text-xs font-bold text-cocoaLight">
+            <span>Descubrir</span>
+            <span class="group-hover:translate-x-1 transition">→</span>
+          </div>
+        </button>
+
+        <!-- Opción 2: Galletas de Invierno -->
+        <button onclick="openModal('modal-memories')" class="menu-card group text-left bg-gradient-to-br from-ice/90 via-snow to-white text-cocoa rounded-3xl p-6 shadow-lg border-2 border-iceDeep/60 relative overflow-hidden cursor-pointer">
+          <div class="flex items-start justify-between mb-5">
+            <span class="sticker text-4xl">🍪</span>
+            <span class="text-[11px] font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-white/80 text-cocoa border border-champagne/60">N.° 2</span>
+          </div>
+          <h3 class="font-serif text-2xl font-bold text-cocoa leading-snug">Galletas de Invierno</h3>
+          <p class="font-hand text-xl text-cocoaLight mt-2">Toca para abrir...</p>
+          <div class="mt-5 pt-3 border-t border-cocoa/10 flex items-center justify-between text-xs font-bold text-cocoaLight">
+            <span>Descubrir</span>
+            <span class="group-hover:translate-x-1 transition">→</span>
+          </div>
+        </button>
+
+        <!-- Opción 3: Tarjeta Dulce -->
+        <button onclick="openModal('modal-coupons')" class="menu-card group text-left bg-gradient-to-br from-mint/95 via-snow to-white text-cocoa rounded-3xl p-6 shadow-lg border-2 border-mintDeep/65 relative overflow-hidden cursor-pointer">
+          <div class="flex items-start justify-between mb-5">
+            <span class="sticker text-4xl">🎀</span>
+            <span class="text-[11px] font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-white/80 text-cocoa border border-champagne/60">N.° 3</span>
+          </div>
+          <h3 class="font-serif text-2xl font-bold text-cocoa leading-snug">Tarjeta Dulce</h3>
+          <p class="font-hand text-xl text-cocoaLight mt-2">Toca para abrir...</p>
+          <div class="mt-5 pt-3 border-t border-cocoa/10 flex items-center justify-between text-xs font-bold text-cocoaLight">
+            <span>Descubrir</span>
+            <span class="group-hover:translate-x-1 transition">→</span>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <!-- ZONA B: LA ESTANTERÍA DE LIBROS (TOTALMENTE SORPRESA, SIN SPOILERS) -->
+    <section id="estanteria-libros" class="mb-12">
+      <div class="text-center mb-8">
+        <span class="text-xs font-bold uppercase tracking-[0.22em] text-cocoaLight">🎄 Rincón de Lectura</span>
+        <h2 class="font-serif text-3xl sm:text-4xl font-bold text-cocoa mt-1">La Estantería</h2>
+        <p class="text-sm sm:text-base text-cocoaLight mt-1">Elige un libro misterioso y abre sus páginas.</p>
+      </div>
+
+      <!-- Mueble / Librero pastel -->
+      <div class="bg-gradient-to-b from-lavender/70 to-blush/55 rounded-3xl p-5 sm:p-8 shadow-xl border-4 border-white relative overflow-hidden">
+        <!-- Guirnalda pastel -->
+        <div class="flex justify-center gap-6 text-xl opacity-90 -mt-2 mb-2 select-none pointer-events-none">
+          <span>❄️</span><span>🎀</span><span>⭐</span><span>🎀</span><span>❄️</span>
+        </div>
+
+        <div class="flex items-end justify-center sm:justify-around gap-4 sm:gap-8 min-h-[260px] sm:min-h-[290px] px-2 pt-4 pb-0 border-b-[16px] border-white/95 rounded-b-xl relative z-10">
+
+          <!-- Adorno izquierdo -->
+          <div class="hidden sm:flex flex-col items-center pb-2 select-none">
+            <span class="sticker text-4xl mb-1">⛄</span>
+            <div class="w-12 h-2 bg-white/80 rounded-full"></div>
+          </div>
+
+          <!-- Libro 1: Capítulo I -->
+          <button onclick="openModal('modal-playlist')" class="book-spine w-24 sm:w-28 h-[235px] sm:h-[260px] bg-gradient-to-b from-ice to-iceDeep text-cocoa flex flex-col items-center justify-between py-5 px-2 border-t-4 border-white cursor-pointer" title="Abrir Capítulo I">
+            <span class="text-xs tracking-[0.2em] uppercase text-cocoaLight font-bold">Vol. I</span>
+            <span class="font-serif font-bold text-lg sm:text-xl tracking-wide text-center leading-tight">Capítulo I</span>
+            <span class="text-xl rotate-90">❄️</span>
+          </button>
+
+          <!-- Libro decorativo pastel -->
+          <div class="hidden sm:flex book-spine w-9 h-[195px] bg-gradient-to-b from-mint to-mintDeep/80 text-cocoa/70 items-center justify-center py-4 pointer-events-none select-none border-t-2 border-white">
+            <span class="font-serif text-xs tracking-widest">INVIERNO</span>
+          </div>
+
+          <!-- Libro 2: Capítulo II -->
+          <button onclick="openModal('modal-letter')" class="book-spine w-24 sm:w-28 h-[250px] sm:h-[275px] bg-gradient-to-b from-blush to-blushDeep text-cocoa flex flex-col items-center justify-between py-5 px-2 border-t-4 border-white cursor-pointer" title="Abrir Capítulo II">
+            <span class="text-xs tracking-[0.2em] uppercase text-cocoaLight font-bold">Vol. II</span>
+            <span class="font-serif font-bold text-lg sm:text-xl tracking-wide text-center leading-tight">Capítulo II</span>
+            <span class="text-xl rotate-90">⭐</span>
+          </button>
+
+          <!-- Adorno derecho -->
+          <div class="hidden sm:flex flex-col items-center pb-2 select-none">
+            <span class="sticker text-4xl mb-1">🧣</span>
+            <span class="text-xs font-hand text-cocoaLight mt-1">edición especial</span>
+          </div>
+        </div>
+
+        <!-- Botones discretos debajo del estante (sin spoilers) -->
+        <div class="grid grid-cols-2 gap-4 mt-5 text-center">
+          <button onclick="openModal('modal-playlist')" class="text-xs sm:text-sm font-bold text-cocoa hover:text-cocoaLight transition cursor-pointer">
+            ❄️ Abrir Capítulo I
+          </button>
+          <button onclick="openModal('modal-letter')" class="text-xs sm:text-sm font-bold text-cocoa hover:text-cocoaLight transition cursor-pointer">
+            ⭐ Abrir Capítulo II
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- PIE DE PÁGINA -->
+    <footer class="text-center text-cocoaLight text-xs sm:text-sm pt-4">
+      <p class="font-hand text-2xl text-cocoa mb-1">Con cariño, nieve suavecita y magia pastel ❄️</p>
+      <p id="footer-text" class="editable-field inline-block" contenteditable="true" data-path="footer.text">Café &amp; Libros de Invierno</p>
+    </footer>
+  </main>
+
+  <!-- ========================================================= -->
+  <!-- MODALES SORPRESA                                          -->
+  <!-- ========================================================= -->
+
+  <!-- MODAL 1: Latte de Nieve (Bienvenida + 1 Polaroid) -->
+  <div id="modal-welcome" class="fixed inset-0 z-50 hidden items-center justify-center bg-cocoa/35 backdrop-blur-sm p-4 modal-backdrop" onclick="closeModalOnBackdrop(event, 'modal-welcome')">
+    <div class="modal-card bg-snow rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border-2 border-blush relative">
+      <button onclick="closeModal('modal-welcome')" class="sticky top-0 float-right w-9 h-9 rounded-full bg-blush text-cocoa font-bold flex items-center justify-center hover:bg-blushDeep transition cursor-pointer">✕</button>
+      <div class="text-center mb-6">
+        <span class="sticker text-4xl">☕</span>
+        <h3 class="font-serif text-3xl font-bold text-cocoa mt-2">Latte de Nieve</h3>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-12 gap-8 items-center">
+        <div class="md:col-span-5 flex flex-col items-center">
+          <div class="polaroid w-full max-w-[260px] rotate-[-2deg]">
+            <div class="washi-tape"></div>
+            <div class="relative aspect-square bg-ice/30 rounded-sm overflow-hidden border border-blush/50">
+              <img id="welcome-photo-img" src="https://images.unsplash.com/photo-1512909006721-3d6018887383?auto=format&amp;fit=crop&amp;w=700&amp;q=80" alt="Foto Polaroid" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/500x500/F8D7E3/5C4A47?text=Tu+Foto+Aqui'">
+              <div class="edit-only absolute inset-0 bg-cocoa/45 opacity-0 hover:opacity-100 transition flex flex-col items-center justify-center gap-2 p-2">
+                <label class="cursor-pointer px-3 py-1.5 rounded-full bg-white text-cocoa text-xs font-bold shadow">
+                  📷 Subir foto
+                  <input type="file" accept="image/*" class="hidden" onchange="handleImageUpload(event, 'welcome.photo', 'welcome-photo-img')">
+                </label>
+                <button onclick="promptImageUrl('welcome.photo', 'welcome-photo-img')" class="px-3 py-1.5 rounded-full bg-champagne text-cocoa text-xs font-bold shadow cursor-pointer">
+                  🔗 Pegar URL
+                </button>
+              </div>
+            </div>
+            <p id="welcome-photo-caption" class="editable-field font-hand text-2xl text-cocoa text-center mt-3 leading-snug" contenteditable="true" data-path="welcome.caption">Una taza cálida para empezar ☕</p>
+            <span class="sticker text-2xl absolute -bottom-3 -right-3 rotate-[14deg]">🎅</span>
+            <span class="sticker text-2xl absolute top-8 -left-4 rotate-[-16deg]">❄️</span>
+          </div>
+          <p class="edit-only text-[11px] text-cocoaLight mt-3 text-center">Pasa el mouse o toca la foto para cambiarla</p>
+        </div>
+
+        <div class="md:col-span-7 text-center md:text-left">
+          <h4 id="welcome-heading" class="editable-field font-serif text-2xl sm:text-3xl font-bold text-cocoa mb-3" contenteditable="true" data-path="welcome.heading">Qué bonito que estés aquí</h4>
+          <p id="welcome-note" class="editable-field text-cocoaLight text-base sm:text-lg leading-relaxed whitespace-pre-line" contenteditable="true" data-path="welcome.note">Preparé este pequeño refugio invernal como un abrazo en forma de página web.
+
+Sírvete algo calentito, ponte cómodo y ve abriendo cada opción del menú y de la estantería a tu ritmo. Todo aquí fue guardado pensando en ti.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: Galletas de Invierno (3 Polaroids + Notitas) -->
+  <div id="modal-memories" class="fixed inset-0 z-50 hidden items-center justify-center bg-cocoa/35 backdrop-blur-sm p-4 modal-backdrop" onclick="closeModalOnBackdrop(event, 'modal-memories')">
+    <div class="modal-card bg-snow rounded-3xl max-w-5xl w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border-2 border-iceDeep/70 relative">
+      <button onclick="closeModal('modal-memories')" class="sticky top-0 float-right w-9 h-9 rounded-full bg-ice text-cocoa font-bold flex items-center justify-center hover:bg-iceDeep transition cursor-pointer">✕</button>
+      <div class="text-center mb-8">
+        <span class="sticker text-4xl">🍪</span>
+        <h3 class="font-serif text-3xl sm:text-4xl font-bold text-cocoa mt-2">Galletas de Invierno</h3>
+        <p class="font-hand text-2xl text-cocoaLight mt-1">Tres instantes guardados con cariño</p>
+      </div>
+
+      <div id="memories-grid" class="grid grid-cols-1 md:grid-cols-3 gap-8 items-start"><div class="flex flex-col items-center gap-5">
+          <div class="polaroid w-full max-w-[270px]" style="transform: rotate(-2.5deg);">
+            <div class="washi-tape ice"></div>
+            <div class="relative aspect-square bg-ice/30 rounded-sm overflow-hidden border border-blush/50">
+              <img id="mem-img-0" src="https://images.unsplash.com/photo-1543589077-47d81606c1bf?auto=format&amp;fit=crop&amp;w=700&amp;q=80" alt="Momento 1" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/500x500/D6EBF5/5C4A47?text=Momento+1'">
+              <div class="edit-only absolute inset-0 bg-cocoa/45 opacity-0 hover:opacity-100 transition flex flex-col items-center justify-center gap-2 p-2">
+                <label class="cursor-pointer px-3 py-1.5 rounded-full bg-white text-cocoa text-xs font-bold shadow">
+                  📷 Subir
+                  <input type="file" accept="image/*" class="hidden" onchange="handleImageUpload(event, 'memories.0.photo', 'mem-img-0')">
+                </label>
+                <button onclick="promptImageUrl('memories.0.photo', 'mem-img-0')" class="px-3 py-1.5 rounded-full bg-champagne text-cocoa text-xs font-bold shadow cursor-pointer">
+                  🔗 URL
+                </button>
+              </div>
+            </div>
+            <p class="editable-field font-hand text-2xl text-cocoa text-center mt-3" contenteditable="true" onblur="updateMemoryField(0, 'caption', this.textContent)">Luces &amp; sonrisas</p>
+            <span class="sticker text-2xl absolute -bottom-3 -right-2 rotate-[12deg]">🎄</span>
+          </div>
+
+          <div class="sticky-note w-full max-w-[270px] p-4 rounded-sm" style="transform: rotate(1deg);">
+            <div class="text-[10px] font-bold uppercase tracking-widest text-cocoaLight mb-1">Notita #1</div>
+            <p class="editable-field font-hand text-xl text-cocoa leading-snug" contenteditable="true" onblur="updateMemoryField(0, 'note', this.textContent)">Aquí puedes escribir un recuerdo bonito, una anécdota chistosa o simplemente por qué este momento fue tan especial.</p>
+          </div>
+        </div><div class="flex flex-col items-center gap-5">
+          <div class="polaroid w-full max-w-[270px]" style="transform: rotate(2deg);">
+            <div class="washi-tape mint"></div>
+            <div class="relative aspect-square bg-ice/30 rounded-sm overflow-hidden border border-blush/50">
+              <img id="mem-img-1" src="https://images.unsplash.com/photo-1482517967863-00e15c9b44be?auto=format&amp;fit=crop&amp;w=700&amp;q=80" alt="Momento 2" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/500x500/D6EBF5/5C4A47?text=Momento+2'">
+              <div class="edit-only absolute inset-0 bg-cocoa/45 opacity-0 hover:opacity-100 transition flex flex-col items-center justify-center gap-2 p-2">
+                <label class="cursor-pointer px-3 py-1.5 rounded-full bg-white text-cocoa text-xs font-bold shadow">
+                  📷 Subir
+                  <input type="file" accept="image/*" class="hidden" onchange="handleImageUpload(event, 'memories.1.photo', 'mem-img-1')">
+                </label>
+                <button onclick="promptImageUrl('memories.1.photo', 'mem-img-1')" class="px-3 py-1.5 rounded-full bg-champagne text-cocoa text-xs font-bold shadow cursor-pointer">
+                  🔗 URL
+                </button>
+              </div>
+            </div>
+            <p class="editable-field font-hand text-2xl text-cocoa text-center mt-3" contenteditable="true" onblur="updateMemoryField(1, 'caption', this.textContent)">Noches acogedoras</p>
+            <span class="sticker text-2xl absolute -bottom-3 -right-2 rotate-[12deg]">⭐</span>
+          </div>
+
+          <div class="sticky-note w-full max-w-[270px] p-4 rounded-sm" style="transform: rotate(-1.2deg);">
+            <div class="text-[10px] font-bold uppercase tracking-widest text-cocoaLight mb-1">Notita #2</div>
+            <p class="editable-field font-hand text-xl text-cocoa leading-snug" contenteditable="true" onblur="updateMemoryField(1, 'note', this.textContent)">Me encanta compartir canciones, risas y pequeños detalles contigo. Gracias por hacer más cálido el invierno.</p>
+          </div>
+        </div><div class="flex flex-col items-center gap-5">
+          <div class="polaroid w-full max-w-[270px]" style="transform: rotate(-1.5deg);">
+            <div class="washi-tape "></div>
+            <div class="relative aspect-square bg-ice/30 rounded-sm overflow-hidden border border-blush/50">
+              <img id="mem-img-2" src="https://images.unsplash.com/photo-1513297887119-d46091b24bfa?auto=format&amp;fit=crop&amp;w=700&amp;q=80" alt="Momento 3" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/500x500/D6EBF5/5C4A47?text=Momento+3'">
+              <div class="edit-only absolute inset-0 bg-cocoa/45 opacity-0 hover:opacity-100 transition flex flex-col items-center justify-center gap-2 p-2">
+                <label class="cursor-pointer px-3 py-1.5 rounded-full bg-white text-cocoa text-xs font-bold shadow">
+                  📷 Subir
+                  <input type="file" accept="image/*" class="hidden" onchange="handleImageUpload(event, 'memories.2.photo', 'mem-img-2')">
+                </label>
+                <button onclick="promptImageUrl('memories.2.photo', 'mem-img-2')" class="px-3 py-1.5 rounded-full bg-champagne text-cocoa text-xs font-bold shadow cursor-pointer">
+                  🔗 URL
+                </button>
+              </div>
+            </div>
+            <p class="editable-field font-hand text-2xl text-cocoa text-center mt-3" contenteditable="true" onblur="updateMemoryField(2, 'caption', this.textContent)">Magia de temporada</p>
+            <span class="sticker text-2xl absolute -bottom-3 -right-2 rotate-[12deg]">❄️</span>
+          </div>
+
+          <div class="sticky-note w-full max-w-[270px] p-4 rounded-sm" style="transform: rotate(1deg);">
+            <div class="text-[10px] font-bold uppercase tracking-widest text-cocoaLight mb-1">Notita #3</div>
+            <p class="editable-field font-hand text-xl text-cocoa leading-snug" contenteditable="true" onblur="updateMemoryField(2, 'note', this.textContent)">Que esta época nos regale muchos planes tranquilos, bebidas calientes y motivos para sonreír.</p>
+          </div>
+        </div></div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: Tarjeta Dulce (Cupones canjeables) -->
+  <div id="modal-coupons" class="fixed inset-0 z-50 hidden items-center justify-center bg-cocoa/35 backdrop-blur-sm p-4 modal-backdrop" onclick="closeModalOnBackdrop(event, 'modal-coupons')">
+    <div class="modal-card bg-snow rounded-3xl max-w-4xl w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border-2 border-mintDeep/70 relative">
+      <button onclick="closeModal('modal-coupons')" class="sticky top-0 float-right w-9 h-9 rounded-full bg-mint text-cocoa font-bold flex items-center justify-center hover:bg-mintDeep transition cursor-pointer">✕</button>
+      <div class="text-center mb-6">
+        <span class="sticker text-4xl">🎟️</span>
+        <h3 class="font-serif text-3xl sm:text-4xl font-bold text-cocoa mt-2">Tarjeta Dulce</h3>
+        <p class="text-sm text-cocoaLight mt-1">Vales mágicos sin fecha de vencimiento.</p>
+      </div>
+
+      <div id="coupons-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-5 mb-6"><div class="coupon-ticket p-5 flex flex-col justify-between gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <span class="sticker text-3xl shrink-0">☕</span>
+              <div>
+                <h4 class="editable-field font-serif text-xl font-bold text-cocoa leading-tight" contenteditable="true" onblur="updateCouponField(0, 'title', this.textContent)">Chocolate caliente &amp; postre</h4>
+                <p class="editable-field text-sm text-cocoaLight mt-1 leading-snug" contenteditable="true" onblur="updateCouponField(0, 'desc', this.textContent)">Yo invito una bebida calientita con malvaviscos y algo dulce.</p>
+              </div>
+            </div>
+            <button onclick="deleteCoupon(0)" class="edit-only text-xs px-2 py-1 rounded-lg bg-blush text-cocoa hover:bg-blushDeep font-bold cursor-pointer" title="Eliminar vale">🗑️</button>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-dashed border-champagne">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cocoaLight">Café &amp; Libros de Invierno</span>
+            <button onclick="toggleRedeem(0)" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer bg-blush text-cocoa hover:bg-blushDeep shadow-sm border border-blushDeep/60">
+              Canjear ⭐
+            </button>
+          </div>
+
+          
+        </div><div class="coupon-ticket p-5 flex flex-col justify-between gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <span class="sticker text-3xl shrink-0">🎬</span>
+              <div>
+                <h4 class="editable-field font-serif text-xl font-bold text-cocoa leading-tight" contenteditable="true" onblur="updateCouponField(1, 'title', this.textContent)">Noche de peli navideña</h4>
+                <p class="editable-field text-sm text-cocoaLight mt-1 leading-snug" contenteditable="true" onblur="updateCouponField(1, 'desc', this.textContent)">Tú eliges la película, yo pongo las cobijas y palomitas.</p>
+              </div>
+            </div>
+            <button onclick="deleteCoupon(1)" class="edit-only text-xs px-2 py-1 rounded-lg bg-blush text-cocoa hover:bg-blushDeep font-bold cursor-pointer" title="Eliminar vale">🗑️</button>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-dashed border-champagne">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cocoaLight">Café &amp; Libros de Invierno</span>
+            <button onclick="toggleRedeem(1)" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer bg-blush text-cocoa hover:bg-blushDeep shadow-sm border border-blushDeep/60">
+              Canjear ⭐
+            </button>
+          </div>
+
+          
+        </div><div class="coupon-ticket p-5 flex flex-col justify-between gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <span class="sticker text-3xl shrink-0">✨</span>
+              <div>
+                <h4 class="editable-field font-serif text-xl font-bold text-cocoa leading-tight" contenteditable="true" onblur="updateCouponField(2, 'title', this.textContent)">Paseo bajo las luces</h4>
+                <p class="editable-field text-sm text-cocoaLight mt-1 leading-snug" contenteditable="true" onblur="updateCouponField(2, 'desc', this.textContent)">Caminata tranquila viendo luces de temporada y tomando fotos.</p>
+              </div>
+            </div>
+            <button onclick="deleteCoupon(2)" class="edit-only text-xs px-2 py-1 rounded-lg bg-blush text-cocoa hover:bg-blushDeep font-bold cursor-pointer" title="Eliminar vale">🗑️</button>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-dashed border-champagne">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cocoaLight">Café &amp; Libros de Invierno</span>
+            <button onclick="toggleRedeem(2)" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer bg-blush text-cocoa hover:bg-blushDeep shadow-sm border border-blushDeep/60">
+              Canjear ⭐
+            </button>
+          </div>
+
+          
+        </div><div class="coupon-ticket p-5 flex flex-col justify-between gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <span class="sticker text-3xl shrink-0">🤍</span>
+              <div>
+                <h4 class="editable-field font-serif text-xl font-bold text-cocoa leading-tight" contenteditable="true" onblur="updateCouponField(3, 'title', this.textContent)">Vale por un abrazo grande</h4>
+                <p class="editable-field text-sm text-cocoaLight mt-1 leading-snug" contenteditable="true" onblur="updateCouponField(3, 'desc', this.textContent)">Canjeable en cualquier momento, especialmente en días fríos.</p>
+              </div>
+            </div>
+            <button onclick="deleteCoupon(3)" class="edit-only text-xs px-2 py-1 rounded-lg bg-blush text-cocoa hover:bg-blushDeep font-bold cursor-pointer" title="Eliminar vale">🗑️</button>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-dashed border-champagne">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cocoaLight">Café &amp; Libros de Invierno</span>
+            <button onclick="toggleRedeem(3)" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer bg-blush text-cocoa hover:bg-blushDeep shadow-sm border border-blushDeep/60">
+              Canjear ⭐
+            </button>
+          </div>
+
+          
+        </div><div class="coupon-ticket p-5 flex flex-col justify-between gap-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <span class="sticker text-3xl shrink-0">🎁</span>
+              <div>
+                <h4 class="editable-field font-serif text-xl font-bold text-cocoa leading-tight" contenteditable="true" onblur="updateCouponField(4, 'title', this.textContent)">Sorpresa especial</h4>
+                <p class="editable-field text-sm text-cocoaLight mt-1 leading-snug" contenteditable="true" onblur="updateCouponField(4, 'desc', this.textContent)">Un detallito elegido especialmente pensando en ti.</p>
+              </div>
+            </div>
+            <button onclick="deleteCoupon(4)" class="edit-only text-xs px-2 py-1 rounded-lg bg-blush text-cocoa hover:bg-blushDeep font-bold cursor-pointer" title="Eliminar vale">🗑️</button>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-dashed border-champagne">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cocoaLight">Café &amp; Libros de Invierno</span>
+            <button onclick="toggleRedeem(4)" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer bg-blush text-cocoa hover:bg-blushDeep shadow-sm border border-blushDeep/60">
+              Canjear ⭐
+            </button>
+          </div>
+
+          
+        </div></div>
+
+      <div class="edit-only text-center pt-2">
+        <button onclick="addCoupon()" class="px-5 py-2.5 rounded-full bg-mint text-cocoa font-bold text-sm shadow border border-mintDeep hover:brightness-95 transition cursor-pointer">
+          ➕ Agregar nuevo vale
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: Capítulo I (Playlist) -->
+  <div id="modal-playlist" class="fixed inset-0 z-50 hidden items-center justify-center bg-cocoa/35 backdrop-blur-sm p-4 modal-backdrop" onclick="closeModalOnBackdrop(event, 'modal-playlist')">
+    <div class="modal-card bg-snow rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border-2 border-iceDeep relative">
+      <button onclick="closeModal('modal-playlist')" class="sticky top-0 float-right w-9 h-9 rounded-full bg-ice text-cocoa font-bold flex items-center justify-center hover:bg-iceDeep transition cursor-pointer">✕</button>
+      <div class="text-center mb-6">
+        <span class="sticker text-4xl">🎧</span>
+        <h3 id="playlist-title" class="editable-field font-serif text-3xl font-bold text-cocoa mt-2" contenteditable="true" data-path="playlist.title">Capítulo I</h3>
+        <p id="playlist-desc" class="editable-field font-hand text-2xl text-cocoaLight mt-1" contenteditable="true" data-path="playlist.description">Canciones suaves para acompañar una noche de nieve</p>
+      </div>
+
+      <div class="edit-only bg-ice/35 rounded-2xl p-4 mb-5 border border-iceDeep/60">
+        <label class="block text-xs font-bold text-cocoa uppercase tracking-wider mb-2">Link de Spotify, YouTube Music o Apple Music:</label>
+        <div class="flex flex-col sm:flex-row gap-2">
+          <input id="playlist-url-input" type="url" placeholder="https://open.spotify.com/playlist/..." class="flex-1 px-3 py-2 rounded-xl border border-iceDeep bg-white text-sm focus:outline-none focus:border-blushDeep">
+          <button onclick="updatePlaylistUrl()" class="px-4 py-2 rounded-xl bg-iceDeep text-cocoa text-sm font-bold hover:brightness-95 cursor-pointer">
+            Actualizar
+          </button>
+        </div>
+      </div>
+
+      <div id="playlist-embed-container" class="rounded-2xl overflow-hidden bg-white border border-iceDeep/50 p-2 min-h-[160px] flex flex-col items-center justify-center text-center">
+          <iframe style="border-radius:12px" src="https://open.spotify.com/embed/playlist/37i9dQZF1DX0Yxoavh5qJV?utm_source=generator&amp;theme=0" width="100%" height="352" frameborder="0" allowfullscreen="" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>
+          <a href="https://open.spotify.com/playlist/37i9dQZF1DX0Yxoavh5qJV" target="_blank" rel="noopener" class="mt-3 mb-2 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-ice text-cocoa text-xs font-bold border border-iceDeep hover:brightness-95">Abrir en Spotify ↗</a>
+        </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: Capítulo II (Carta + MV) -->
+  <div id="modal-letter" class="fixed inset-0 z-50 hidden items-center justify-center bg-cocoa/35 backdrop-blur-sm p-4 modal-backdrop" onclick="closeModalOnBackdrop(event, 'modal-letter')">
+    <div class="modal-card bg-snow rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border-2 border-blushDeep/70 relative">
+      <button onclick="closeModal('modal-letter')" class="sticky top-0 float-right w-9 h-9 rounded-full bg-blush text-cocoa font-bold flex items-center justify-center hover:bg-blushDeep transition cursor-pointer">✕</button>
+
+      <div class="aged-paper rounded-2xl p-6 sm:p-10 relative border border-blushDeep/40 mb-8">
+        <span class="sticker text-3xl absolute -top-3 -left-3 rotate-[-12deg]">🎄</span>
+        <span class="sticker text-3xl absolute -bottom-3 -right-3 rotate-[12deg]">🎀</span>
+
+        <h3 id="letter-title" class="editable-field font-serif text-3xl font-bold text-cocoa text-center mb-6" contenteditable="true" data-path="letter.title">Capítulo II</h3>
+        <div id="letter-body" class="editable-field font-hand text-2xl sm:text-[26px] text-cocoa leading-[2.1rem] whitespace-pre-line" contenteditable="true" data-path="letter.body">Para mi persona especial,
+
+Quise construir este pequeño refugio invernal donde pudieras entrar siempre que necesites un respiro. Imagina el aroma a canela, chocolate caliente con malvaviscos y las lucecitas encendidas.
+
+Gracias por estar, por las risas y por iluminar tantos días. Ojalá disfrutes cada sorpresa que escondí detrás del menú y de los libros.
+
+Nunca olvides lo mucho que vales y lo bonito que es coincidir contigo.</div>
+        <p id="letter-signature" class="editable-field font-hand text-3xl font-bold text-cocoaLight text-right mt-6" contenteditable="true" data-path="letter.signature">Con mucho cariño, yo ✨</p>
+      </div>
+
+      <div class="bg-lavender/45 rounded-2xl p-5 border border-blush/80">
+        <div class="flex items-center justify-between flex-wrap gap-2 mb-3">
+          <h4 class="font-serif text-xl font-bold text-cocoa flex items-center gap-2">
+            <span>⭐</span> Una escena especial para ti
+          </h4>
+        </div>
+
+        <div class="edit-only mb-4">
+          <label class="block text-xs font-bold text-cocoa uppercase tracking-wider mb-1.5">Link de YouTube (MV / Video):</label>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="mv-url-input" type="url" placeholder="https://www.youtube.com/watch?v=..." class="flex-1 px-3 py-2 rounded-xl border border-blushDeep/60 bg-white text-sm focus:outline-none focus:border-champagneDeep">
+            <button onclick="updateMvUrl()" class="px-4 py-2 rounded-xl bg-blushDeep text-cocoa text-sm font-bold hover:brightness-95 cursor-pointer">
+              Actualizar
+            </button>
+          </div>
+        </div>
+
+        <div id="mv-embed-container" class="rounded-xl overflow-hidden bg-white/70 min-h-[140px] flex items-center justify-center text-center">
+          <div class="w-full aspect-video rounded-xl overflow-hidden shadow">
+            <iframe class="w-full h-full" src="https://www.youtube.com/embed/jfKfPfyJRdk" title="Video" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen=""></iframe>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- SCRIPT PRINCIPAL                                          -->
+  <!-- ========================================================= -->
+  <script id="app-data-script">
+    const INITIAL_DATA = /*__EMBEDDED_DATA__*/{"header":{"badge":"Edición Invernal","title":"Café & Libros de Invierno","subtitle":"Un rincón pastel lleno de pequeñas sorpresas para ti"},"welcome":{"heading":"Qué bonito que estés aquí","note":"Preparé este pequeño refugio invernal como un abrazo en forma de página web.\n\nSírvete algo calentito, ponte cómodo y ve abriendo cada opción del menú y de la estantería a tu ritmo. Todo aquí fue guardado pensando en ti.","photo":"https://images.unsplash.com/photo-1512909006721-3d6018887383?auto=format&fit=crop&w=700&q=80","caption":"Una taza cálida para empezar ☕"},"memories":[{"photo":"https://images.unsplash.com/photo-1543589077-47d81606c1bf?auto=format&fit=crop&w=700&q=80","caption":"Luces & sonrisas","note":"Aquí puedes escribir un recuerdo bonito, una anécdota chistosa o simplemente por qué este momento fue tan especial.","rotate":"-2.5deg","tape":"ice","sticker":"🎄"},{"photo":"https://images.unsplash.com/photo-1482517967863-00e15c9b44be?auto=format&fit=crop&w=700&q=80","caption":"Noches acogedoras","note":"Me encanta compartir canciones, risas y pequeños detalles contigo. Gracias por hacer más cálido el invierno.","rotate":"2deg","tape":"mint","sticker":"⭐"},{"photo":"https://images.unsplash.com/photo-1513297887119-d46091b24bfa?auto=format&fit=crop&w=700&q=80","caption":"Magia de temporada","note":"Que esta época nos regale muchos planes tranquilos, bebidas calientes y motivos para sonreír.","rotate":"-1.5deg","tape":"","sticker":"❄️"}],"coupons":[{"id":1,"title":"Chocolate caliente & postre","desc":"Yo invito una bebida calientita con malvaviscos y algo dulce.","icon":"☕","redeemed":false},{"id":2,"title":"Noche de peli navideña","desc":"Tú eliges la película, yo pongo las cobijas y palomitas.","icon":"🎬","redeemed":false},{"id":3,"title":"Paseo bajo las luces","desc":"Caminata tranquila viendo luces de temporada y tomando fotos.","icon":"✨","redeemed":false},{"id":4,"title":"Vale por un abrazo grande","desc":"Canjeable en cualquier momento, especialmente en días fríos.","icon":"🤍","redeemed":false},{"id":5,"title":"Sorpresa especial","desc":"Un detallito elegido especialmente pensando en ti.","icon":"🎁","redeemed":false}],"playlist":{"title":"Capítulo I","description":"Canciones suaves para acompañar una noche de nieve","url":"https://open.spotify.com/playlist/37i9dQZF1DX0Yxoavh5qJV"},"letter":{"title":"Capítulo II","body":"Para mi persona especial,\n\nQuise construir este pequeño refugio invernal donde pudieras entrar siempre que necesites un respiro. Imagina el aroma a canela, chocolate caliente con malvaviscos y las lucecitas encendidas.\n\nGracias por estar, por las risas y por iluminar tantos días. Ojalá disfrutes cada sorpresa que escondí detrás del menú y de los libros.\n\nNunca olvides lo mucho que vales y lo bonito que es coincidir contigo.","signature":"Con mucho cariño, yo ✨","mvUrl":"https://www.youtube.com/watch?v=jfKfPfyJRdk"},"footer":{"text":"Café & Libros de Invierno"}}/*__END_EMBEDDED_DATA__*/;
+
+    const DEFAULT_GIFT_MODE = true;
+    const STORAGE_KEY = 'cafe_libros_invierno_pastel_v1';
+
+    let appData = loadData();
+    let isGiftMode = DEFAULT_GIFT_MODE;
+    let snowEnabled = true;
+
+    function loadData() {
+      if (DEFAULT_GIFT_MODE) {
+        return JSON.parse(JSON.stringify(INITIAL_DATA));
+      }
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) return JSON.parse(saved);
+      } catch (e) {
+        console.warn("No se pudo leer localStorage", e);
+      }
+      return JSON.parse(JSON.stringify(INITIAL_DATA));
+    }
+
+    function getByPath(obj, path) {
+      return path.split('.').reduce((acc, k) => acc && acc[k], obj);
+    }
+
+    function setByPath(obj, path, value) {
+      const keys = path.split('.');
+      const last = keys.pop();
+      const target = keys.reduce((acc, k) => acc[k], obj);
+      if (target) target[last] = value;
+    }
+
+    function showToast(msg, icon = '❄️') {
+      const t = document.getElementById('toast');
+      document.getElementById('toast-msg').textContent = msg;
+      document.getElementById('toast-icon').textContent = icon;
+      t.classList.remove('hidden');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => t.classList.add('hidden'), 2800);
+    }
+
+    function renderAll() {
+      document.querySelectorAll('[data-path]').forEach(el => {
+        const val = getByPath(appData, el.dataset.path);
+        if (val !== undefined) el.textContent = val;
+      });
+
+      document.getElementById('welcome-photo-img').src = appData.welcome.photo;
+      document.getElementById('playlist-url-input').value = appData.playlist.url || '';
+      document.getElementById('mv-url-input').value = appData.letter.mvUrl || '';
+
+      renderMemories();
+      renderCoupons();
+      renderPlaylistEmbed();
+      renderMvEmbed();
+      applyModeUI();
+    }
+
+    function renderMemories() {
+      const grid = document.getElementById('memories-grid');
+      grid.innerHTML = '';
+      appData.memories.forEach((m, idx) => {
+        const card = document.createElement('div');
+        card.className = 'flex flex-col items-center gap-5';
+        card.innerHTML = `
+          <div class="polaroid w-full max-w-[270px]" style="transform: rotate(${m.rotate});">
+            <div class="washi-tape ${m.tape}"></div>
+            <div class="relative aspect-square bg-ice/30 rounded-sm overflow-hidden border border-blush/50">
+              <img id="mem-img-${idx}" src="${m.photo}" alt="Momento ${idx + 1}" class="w-full h-full object-cover" onerror="this.src='https://placehold.co/500x500/D6EBF5/5C4A47?text=Momento+${idx + 1}'" />
+              <div class="edit-only absolute inset-0 bg-cocoa/45 opacity-0 hover:opacity-100 transition flex flex-col items-center justify-center gap-2 p-2">
+                <label class="cursor-pointer px-3 py-1.5 rounded-full bg-white text-cocoa text-xs font-bold shadow">
+                  📷 Subir
+                  <input type="file" accept="image/*" class="hidden" onchange="handleImageUpload(event, 'memories.${idx}.photo', 'mem-img-${idx}')" />
+                </label>
+                <button onclick="promptImageUrl('memories.${idx}.photo', 'mem-img-${idx}')" class="px-3 py-1.5 rounded-full bg-champagne text-cocoa text-xs font-bold shadow cursor-pointer">
+                  🔗 URL
+                </button>
+              </div>
+            </div>
+            <p class="editable-field font-hand text-2xl text-cocoa text-center mt-3" contenteditable="${!isGiftMode}" onblur="updateMemoryField(${idx}, 'caption', this.textContent)">${escapeHtml(m.caption)}</p>
+            <span class="sticker text-2xl absolute -bottom-3 -right-2 rotate-[12deg]">${m.sticker}</span>
+          </div>
+
+          <div class="sticky-note w-full max-w-[270px] p-4 rounded-sm" style="transform: rotate(${idx % 2 === 0 ? '1deg' : '-1.2deg'});">
+            <div class="text-[10px] font-bold uppercase tracking-widest text-cocoaLight mb-1">Notita #${idx + 1}</div>
+            <p class="editable-field font-hand text-xl text-cocoa leading-snug" contenteditable="${!isGiftMode}" onblur="updateMemoryField(${idx}, 'note', this.textContent)">${escapeHtml(m.note)}</p>
+          </div>
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    function updateMemoryField(idx, field, val) {
+      appData.memories[idx][field] = val.trim();
+    }
+
+    function renderCoupons() {
+      const grid = document.getElementById('coupons-grid');
+      grid.innerHTML = '';
+
+      appData.coupons.forEach((c, idx) => {
+        const div = document.createElement('div');
+        div.className = 'coupon-ticket p-5 flex flex-col justify-between gap-3';
+        div.innerHTML = `
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <span class="sticker text-3xl shrink-0">${c.icon || '🎟️'}</span>
+              <div>
+                <h4 class="editable-field font-serif text-xl font-bold text-cocoa leading-tight" contenteditable="${!isGiftMode}" onblur="updateCouponField(${idx}, 'title', this.textContent)">${escapeHtml(c.title)}</h4>
+                <p class="editable-field text-sm text-cocoaLight mt-1 leading-snug" contenteditable="${!isGiftMode}" onblur="updateCouponField(${idx}, 'desc', this.textContent)">${escapeHtml(c.desc)}</p>
+              </div>
+            </div>
+            <button onclick="deleteCoupon(${idx})" class="edit-only text-xs px-2 py-1 rounded-lg bg-blush text-cocoa hover:bg-blushDeep font-bold cursor-pointer" title="Eliminar vale">🗑️</button>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-dashed border-champagne">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cocoaLight">Café & Libros de Invierno</span>
+            <button onclick="toggleRedeem(${idx})" class="px-3.5 py-1.5 rounded-full text-xs font-bold transition cursor-pointer ${c.redeemed ? 'bg-mint text-cocoa border border-mintDeep' : 'bg-blush text-cocoa hover:bg-blushDeep shadow-sm border border-blushDeep/60'}">
+              ${c.redeemed ? 'Desmarcar' : 'Canjear ⭐'}
+            </button>
+          </div>
+
+          ${c.redeemed ? `
+            <div class="coupon-stamp">
+              <div class="stamp-badge font-serif text-lg sm:text-xl">CANJEADO ❄️⭐</div>
+            </div>
+          ` : ''}
+        `;
+        grid.appendChild(div);
+      });
+    }
+
+    function updateCouponField(idx, field, val) {
+      appData.coupons[idx][field] = val.trim();
+    }
+
+    function toggleRedeem(idx) {
+      appData.coupons[idx].redeemed = !appData.coupons[idx].redeemed;
+      renderCoupons();
+      showToast(appData.coupons[idx].redeemed ? '¡Vale canjeado! ⭐' : 'Vale disponible otra vez', '🎟️');
+    }
+
+    function addCoupon() {
+      appData.coupons.push({
+        id: Date.now(),
+        title: "Nuevo vale especial",
+        desc: "Escribe aquí tu promesa o plan invernal.",
+        icon: "🎁",
+        redeemed: false
+      });
+      renderCoupons();
+      showToast('Vale agregado', '➕');
+    }
+
+    function deleteCoupon(idx) {
+      appData.coupons.splice(idx, 1);
+      renderCoupons();
+      showToast('Vale eliminado', '🗑️');
+    }
+
+    function updatePlaylistUrl() {
+      appData.playlist.url = document.getElementById('playlist-url-input').value.trim();
+      renderPlaylistEmbed();
+      showToast('Música actualizada', '🎧');
+    }
+
+    function renderPlaylistEmbed() {
+      const container = document.getElementById('playlist-embed-container');
+      const url = (appData.playlist.url || '').trim();
+      if (!url) {
+        container.innerHTML = `<p class="text-sm text-cocoaLight p-6">Aún no se ha añadido un link musical.</p>`;
+        return;
+      }
+
+      const spotifyMatch = url.match(/open\.spotify\.com\/(playlist|album|track)\/([a-zA-Z0-9]+)/);
+      if (spotifyMatch) {
+        const [, type, id] = spotifyMatch;
+        container.innerHTML = `
+          <iframe style="border-radius:12px" src="https://open.spotify.com/embed/${type}/${id}?utm_source=generator&theme=0" width="100%" height="352" frameBorder="0" allowfullscreen="" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>
+          <a href="${escapeAttr(url)}" target="_blank" rel="noopener" class="mt-3 mb-2 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-ice text-cocoa text-xs font-bold border border-iceDeep hover:brightness-95">Abrir en Spotify ↗</a>
+        `;
+        return;
+      }
+
+      const ytId = extractYouTubeId(url);
+      if (ytId) {
+        container.innerHTML = `
+          <div class="w-full aspect-video rounded-xl overflow-hidden">
+            <iframe class="w-full h-full" src="https://www.youtube.com/embed/${ytId}" title="Música" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>
+          </div>
+          <a href="${escapeAttr(url)}" target="_blank" rel="noopener" class="mt-3 mb-2 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-ice text-cocoa text-xs font-bold border border-iceDeep hover:brightness-95">Abrir enlace ↗</a>
+        `;
+        return;
+      }
+
+      container.innerHTML = `
+        <div class="p-6 flex flex-col items-center gap-3">
+          <span class="sticker text-5xl">🎶</span>
+          <h4 class="font-serif text-xl font-bold text-cocoa">Escucha estas melodías</h4>
+          <p class="text-sm text-cocoaLight max-w-sm">Haz clic abajo para abrir la selección musical especial de invierno.</p>
+          <a href="${escapeAttr(url)}" target="_blank" rel="noopener" class="px-5 py-2.5 rounded-full bg-ice text-cocoa text-sm font-bold shadow border border-iceDeep hover:brightness-95 transition">
+            Reproducir ahora ↗
+          </a>
+        </div>
+      `;
+    }
+
+    function updateMvUrl() {
+      appData.letter.mvUrl = document.getElementById('mv-url-input').value.trim();
+      renderMvEmbed();
+      showToast('Video actualizado', '⭐');
+    }
+
+    function renderMvEmbed() {
+      const container = document.getElementById('mv-embed-container');
+      const url = (appData.letter.mvUrl || '').trim();
+      if (!url) {
+        container.innerHTML = `<p class="text-sm text-cocoaLight p-4">Aún no se ha añadido un link de video.</p>`;
+        return;
+      }
+
+      const ytId = extractYouTubeId(url);
+      if (ytId) {
+        container.innerHTML = `
+          <div class="w-full aspect-video rounded-xl overflow-hidden shadow">
+            <iframe class="w-full h-full" src="https://www.youtube.com/embed/${ytId}" title="Video" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>
+          </div>
+        `;
+        return;
+      }
+
+      container.innerHTML = `
+        <div class="p-5 flex flex-col items-center gap-2">
+          <span class="text-3xl">🎬</span>
+          <a href="${escapeAttr(url)}" target="_blank" rel="noopener" class="px-5 py-2 rounded-full bg-blush text-cocoa text-sm font-bold shadow border border-blushDeep hover:brightness-95 transition">
+            Ver Video ↗
+          </a>
+        </div>
+      `;
+    }
+
+    function extractYouTubeId(url) {
+      const m = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/);
+      return m ? m[1] : null;
+    }
+
+    function handleImageUpload(event, path, imgId) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = function (e) {
+        setByPath(appData, path, e.target.result);
+        const img = document.getElementById(imgId);
+        if (img) img.src = e.target.result;
+        showToast('Foto cargada correctamente', '📷');
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function promptImageUrl(path, imgId) {
+      const current = getByPath(appData, path) || '';
+      const url = window.prompt('Pega el enlace (URL) de la imagen:', current.startsWith('data:') ? '' : current);
+      if (url && url.trim()) {
+        setByPath(appData, path, url.trim());
+        const img = document.getElementById(imgId);
+        if (img) img.src = url.trim();
+        showToast('Imagen actualizada', '🔗');
+      }
+    }
+
+    document.addEventListener('input', (e) => {
+      const el = e.target;
+      if (el.dataset && el.dataset.path) {
+        setByPath(appData, el.dataset.path, el.textContent);
+      }
+    });
+
+    function saveData() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(appData));
+        showToast('Cambios guardados en este navegador', '💾');
+      } catch (e) {
+        showToast('Las fotos son muy pesadas para localStorage, usa "Descargar HTML"', '⚠️');
+      }
+    }
+
+    function toggleMode() {
+      if (DEFAULT_GIFT_MODE) return;
+      isGiftMode = !isGiftMode;
+      applyModeUI();
+      renderMemories();
+      renderCoupons();
+      showToast(isGiftMode ? 'Vista previa: Modo Regalo' : 'Modo Edición activado', isGiftMode ? '🎁' : '✏️');
+    }
+
+    function applyModeUI() {
+      document.body.classList.toggle('gift-mode', isGiftMode);
+      document.body.classList.toggle('edit-mode', !isGiftMode);
+
+      document.querySelectorAll('[data-path]').forEach(el => {
+        el.contentEditable = isGiftMode ? 'false' : 'true';
+      });
+
+      const modeBtn = document.getElementById('mode-toggle-btn');
+      if (DEFAULT_GIFT_MODE) {
+        modeBtn.style.display = 'none';
+      } else {
+        document.getElementById('mode-icon').textContent = isGiftMode ? '✏️' : '👀';
+        document.getElementById('mode-text').textContent = isGiftMode ? 'Volver a Editar' : 'Ver Modo Regalo';
+      }
+    }
+
+    function exportGiftHTML() {
+      saveData();
+      let html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      const serialized = JSON.stringify(appData);
+
+      html = html.replace(
+        /const INITIAL_DATA = \/\*__EMBEDDED_DATA__\*\/[\s\S]*?\/\*__END_EMBEDDED_DATA__\*\/;/,
+        `const INITIAL_DATA = /*__EMBEDDED_DATA__*/${serialized}/*__END_EMBEDDED_DATA__*/;`
+      );
+      html = html.replace(
+        'const DEFAULT_GIFT_MODE = false;',
+        'const DEFAULT_GIFT_MODE = true;'
+      );
+      html = html.replace(/class="fixed inset-0 z-50 hidden /g, 'class="fixed inset-0 z-50 hidden ');
+
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'cafe-libros-de-invierno-regalo.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+
+      showToast('¡HTML listo para regalar descargado! 🎁', '✨');
+    }
+
+    function openModal(id) {
+      const m = document.getElementById(id);
+      if (!m) return;
+      m.classList.remove('hidden');
+      m.classList.add('flex');
+      document.body.style.overflow = 'hidden';
+    }
+
+    function closeModal(id) {
+      const m = document.getElementById(id);
+      if (!m) return;
+      m.classList.add('hidden');
+      m.classList.remove('flex');
+      document.body.style.overflow = '';
+    }
+
+    function closeModalOnBackdrop(e, id) {
+      if (e.target.id === id) closeModal(id);
+    }
+
+    const snowSymbols = ['❄', '❅', '❆', '·', '❄', '•'];
+    function createSnow() {
+      const container = document.getElementById('snow-container');
+      container.innerHTML = '';
+      for (let i = 0; i < 30; i++) {
+        const flake = document.createElement('span');
+        flake.className = 'snowflake';
+        flake.textContent = snowSymbols[i % snowSymbols.length];
+        flake.style.left = Math.random() * 100 + 'vw';
+        flake.style.animationDuration = (8 + Math.random() * 12) + 's';
+        flake.style.animationDelay = (-Math.random() * 15) + 's';
+        flake.style.fontSize = (0.7 + Math.random() * 1.1) + 'rem';
+        container.appendChild(flake);
+      }
+    }
+
+    function toggleSnow() {
+      snowEnabled = !snowEnabled;
+      document.getElementById('snow-container').style.display = snowEnabled ? 'block' : 'none';
+      document.getElementById('snow-toggle-btn').style.opacity = snowEnabled ? '1' : '0.45';
+    }
+
+    function escapeHtml(str) {
+      return String(str || '').replace(/[&<>"']/g, s => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[s]));
+    }
+    function escapeAttr(str) {
+      return escapeHtml(str);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      createSnow();
+      renderAll();
+    });
+  </script>
+
+</body></html>
